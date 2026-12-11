@@ -674,8 +674,8 @@ async function enterApp(){
     console.log('📥 Loading existing listings...');
     const msgs = await api('/api/messages?limit=500');
     if (msgs && msgs.length) {
+      lastTs = Math.max(lastTs, ...msgs.map(msg => Number(msg.timestamp) || 0));
       msgs.reverse().forEach(addListing);
-      if (msgs[0] && msgs[0].timestamp) lastTs = msgs[0].timestamp;
       updateAll();
       console.log(`✅ Loaded ${msgs.length} existing listings`);
     }
@@ -726,9 +726,8 @@ async function poll(){
   try{
     const msgs = await api('/api/messages?since=' + lastTs + '&limit=100');
     if(msgs && msgs.length){
-      const newLastTs = msgs[0].timestamp;
+      lastTs = Math.max(lastTs, ...msgs.map(msg => Number(msg.timestamp) || 0));
       msgs.reverse().forEach(addListing);
-      lastTs = newLastTs;
       updateAll();
     }
   } catch(e){}
@@ -736,6 +735,7 @@ async function poll(){
 
 // ── ADD LISTING ──
 function addListing(l){
+  if(l.id && S.listings.some(existing=>existing.id===l.id)) return;
   l.time=new Date((l.timestamp||Date.now()/1000)*1000);
   S.listings.unshift(l);
   if(S.listings.length>2000) S.listings.pop();
@@ -1240,14 +1240,42 @@ async function addChannel(){
   const exists=localChannels.find(c=>c.token===token);
   if(exists){toast('⚠️ This token is already added as: '+exists.label);return;}
   const id='ch_'+Date.now();
-  const ch={id,label,token,active:true,groups:{}};
-  localChannels.push(ch);
+  let response;
+  try{
+    response=await api('/api/channels','POST',{id,label,token});
+  }catch(e){
+    console.error('Failed to add channel:',e);
+    toast('⚠️ Could not add channel: '+e.message);
+    return;
+  }
+  localChannels.push(response.channel);
   saveChannelsToLocal();
-  try{await api('/api/channels','POST',{id,label,token});}catch(e){console.log('Server sync failed');}
   document.getElementById('chLabel').value='';
   document.getElementById('chToken').value='';
   renderChannels();
   toast('✅ Channel added: '+label);
+}
+
+async function restoreChannelState(chId,fallbackGroups={},fallbackActive){
+  const idx=localChannels.findIndex(c=>c.id===chId);
+  if(idx===-1) return;
+  try{
+    const serverChannels=await api('/api/channels');
+    const confirmed=serverChannels.find(c=>c.id===chId);
+    if(confirmed) localChannels[idx]=confirmed;
+    else localChannels.splice(idx,1);
+  }catch(e){
+    console.error('Failed to reload confirmed channel state:',e);
+    const ch=localChannels[idx];
+    if(ch){
+      Object.entries(fallbackGroups).forEach(([groupId,enabled])=>{
+        if(ch.groups&&ch.groups[groupId]) ch.groups[groupId].enabled=enabled;
+      });
+      if(typeof fallbackActive==='boolean') ch.active=fallbackActive;
+    }
+  }
+  saveChannelsToLocal();
+  renderChannels();
 }
 
 async function fetchGroups(chId){
@@ -1256,8 +1284,20 @@ async function fetchGroups(chId){
   toast('⏳ Fetching groups...');
   try{
     const groups=await api('/api/channels/'+chId+'/groups');
-    ch.groups={};
-    groups.forEach(g=>{ch.groups[g.id]={id:g.id,name:g.name,participants:g.participants||0,enabled:true,messageCount:0};});
+    const existingGroups=ch.groups||{};
+    const refreshedGroups={...existingGroups};
+    groups.forEach(g=>{
+      const previous=existingGroups[g.id];
+      refreshedGroups[g.id]={
+        ...previous,
+        id:g.id,
+        name:g.name,
+        participants:typeof g.participants==='number'?g.participants:previous?.participants||0,
+        enabled:typeof g.enabled==='boolean'?g.enabled:previous?.enabled!==false,
+        messageCount:previous?.messageCount||0,
+      };
+    });
+    ch.groups=refreshedGroups;
     saveChannelsToLocal();
     renderChannels();
     toast('✅ Found '+groups.length+' groups');
@@ -1269,9 +1309,18 @@ async function fetchGroups(chId){
 async function toggleChannel(chId){
   const ch=localChannels.find(c=>c.id===chId);
   if(!ch) return;
+  const previousActive=ch.active;
   ch.active=!ch.active;
   saveChannelsToLocal();
-  try{await api('/api/channels/'+chId+'/toggle','PATCH');}catch(e){}
+  try{
+    const result=await api('/api/channels/'+chId+'/toggle','PATCH');
+    ch.active=result.active;
+  }catch(e){
+    console.error('Failed to toggle channel:',e);
+    await restoreChannelState(chId,{},previousActive);
+    toast('⚠️ Could not update channel: '+e.message);
+    return;
+  }
   renderChannels();
   toast(ch.active?'✅ Channel enabled':'⏸ Channel disabled');
 }
@@ -1290,16 +1339,18 @@ async function toggleGroup(chId,groupId,enabled){
   if(idx===-1) return;
   const group=localChannels[idx].groups[groupId];
   if(!group) return;
-  const previousEnabled=group.enabled;
+  const previousEnabled=group.enabled!==false;
   group.enabled=enabled;
   saveChannelsToLocal();
   renderChannels();
   try{
-    await api('/api/channels/'+chId+'/groups/'+groupId,'PATCH',{enabled});
-  }catch(e){
-    group.enabled=previousEnabled;
+    const result=await api('/api/channels/'+chId+'/groups/'+groupId,'PATCH',{enabled});
+    group.enabled=result.enabled;
     saveChannelsToLocal();
     renderChannels();
+  }catch(e){
+    console.error('Failed to update group:',e);
+    await restoreChannelState(chId,{[groupId]:previousEnabled});
     toast('⚠️ Could not update group: '+e.message);
   }
 }
@@ -1307,18 +1358,22 @@ async function toggleGroup(chId,groupId,enabled){
 async function toggleAllGroups(chId,enabled){
   const ch=localChannels.find(c=>c.id===chId);
   if(!ch) return;
-  const previousStates=Object.fromEntries(Object.entries(ch.groups).map(([gId,group])=>[gId,group.enabled]));
+  const previousStates=Object.fromEntries(Object.entries(ch.groups).map(([gId,group])=>[gId,group.enabled!==false]));
   Object.values(ch.groups).forEach(group=>{group.enabled=enabled;});
   saveChannelsToLocal();
   renderChannels();
   try{
-    await api('/api/channels/'+chId+'/groups','PUT',{
+    const result=await api('/api/channels/'+chId+'/groups','PUT',{
       groups:Object.values(ch.groups).map(({id,enabled:groupEnabled})=>({id,enabled:groupEnabled}))
     });
-  }catch(e){
-    Object.entries(previousStates).forEach(([gId,groupEnabled])=>{ch.groups[gId].enabled=groupEnabled;});
+    result.groups.forEach(group=>{
+      if(ch.groups[group.id]) ch.groups[group.id].enabled=group.enabled;
+    });
     saveChannelsToLocal();
     renderChannels();
+  }catch(e){
+    console.error('Failed to update all group states:',e);
+    await restoreChannelState(chId,previousStates);
     toast('⚠️ Could not update groups: '+e.message);
     return;
   }
