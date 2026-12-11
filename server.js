@@ -14,6 +14,12 @@ app.use(cors());
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
+// ⛔ FORCE STOP - IGNORE ALL WEBHOOKS
+app.post(/\/webhook.*/, (req, res) => {
+  console.log(`⛔ BLOCKED: ${req.path} at ${new Date().toISOString()}`);
+  return res.sendStatus(200);
+});
+
 // ── ENV ──
 const CLAUDE_KEY  = process.env.CLAUDE_API_KEY || '';
 const MONGO_URI   = process.env.MONGO_URI || '';
@@ -31,7 +37,6 @@ const mem = {
   alerts: [],
   snapshots: [],
   rawMessages: [],
-  webhookMessageIds: new Set(),
 };
 
 // ── MONGODB (optional, graceful fallback) ──
@@ -48,10 +53,6 @@ async function connectMongo() {
     await db.collection('listings').createIndex({ timestamp: -1 });
     await db.collection('listings').createIndex({ model: 1 });
     await db.collection('listings').createIndex({ type: 1 });
-    await db.collection('listings').createIndex(
-      { channelId: 1, sourceMessageId: 1 },
-      { unique: true, partialFilterExpression: { sourceMessageId: { $exists: true } } }
-    );
     await db.collection('users').createIndex({ email: 1 }, { unique: true });
     await db.collection('channels').createIndex({ id: 1 }, { unique: true });
     
@@ -121,10 +122,7 @@ async function updateChannelGroupsInDB(channelId, groups) {
       { id: channelId },
       { $set: { groups: groups, updatedAt: new Date() } }
     );
-  } catch(e) {
-    console.error('Failed to update groups:', e.message);
-    throw e;
-  }
+  } catch(e) { console.error('Failed to update groups:', e.message); }
 }
 
 // Update entire channel in MongoDB
@@ -135,10 +133,7 @@ async function updateChannelInDB(channelId, updateData) {
       { id: channelId },
       { $set: { ...updateData, updatedAt: new Date() } }
     );
-  } catch(e) {
-    console.error('Failed to update channel:', e.message);
-    throw e;
-  }
+  } catch(e) { console.error('Failed to update channel:', e.message); }
 }
 
 // ── DB HELPERS ──
@@ -151,27 +146,9 @@ const DB = {
     return list.slice(skip, skip + limit);
   },
   async insertListing(l) {
-    if (db) {
-      try {
-        await db.collection('listings').insertOne(l);
-        return true;
-      } catch (e) {
-        if (e.code === 11000 && l.sourceMessageId) return false;
-        throw e;
-      }
-    }
-    if (l.sourceMessageId) {
-      const messageKey = JSON.stringify([l.channelId, l.sourceMessageId]);
-      if (mem.webhookMessageIds.has(messageKey)) return false;
-      mem.webhookMessageIds.add(messageKey);
-    }
+    if (db) return db.collection('listings').insertOne(l);
     mem.listings.unshift(l);
     if (mem.listings.length > 5000) mem.listings.pop();
-    return true;
-  },
-  async hasWebhookMessage(channelId, sourceMessageId) {
-    if (db) return !!(await db.collection('listings').findOne({ channelId, sourceMessageId }));
-    return mem.webhookMessageIds.has(JSON.stringify([channelId, sourceMessageId]));
   },
   async countListings(filter={}) {
     if (db) return db.collection('listings').countDocuments(filter);
@@ -227,7 +204,7 @@ function getOrCreateChannel(channelId, label='') {
 function isGroupAllowed(channelId, groupId) {
   const ch = channels[channelId];
   if (!ch) {
-    console.log(`⚠️ Channel ${channelId} not found - allowing message without channel tracking`);
+    console.log(`⚠️ Channel ${channelId} not found - allowing message (will create channel)`);
     return true;
   }
   const groupKeys = Object.keys(ch.groups || {});
@@ -254,11 +231,7 @@ function isGroupAllowed(channelId, groupId) {
 }
 
 function trackGroup(channelId, groupId, groupName, msgCount=1) {
-  const ch = channels[channelId];
-  if (!ch) {
-    console.log(`⚠️ Skipping group tracking for unknown channel ${channelId}`);
-    return;
-  }
+  const ch = getOrCreateChannel(channelId);
   if (!ch.groups[groupId]) {
     ch.groups[groupId] = { id: groupId, name: groupName||groupId, enabled: true, messageCount: 0, firstSeen: new Date() };
     console.log(`📁 New group tracked: ${groupName||groupId} for channel ${channelId}`);
@@ -359,11 +332,6 @@ async function processWebhook(req, res) {
   // Get channel ID
   const channelId = req.query.channel || req.headers['x-channel-id'] || 'default';
   console.log(`📱 Channel ID: ${channelId}`);
-  const channel = channels[channelId];
-  if (channel && channel.active === false) {
-    console.log(`⏸️ Channel ${channelId} is paused — skipping messages`);
-    return;
-  }
   
   // Get messages
   const messages = req.body.messages || [];
@@ -399,9 +367,6 @@ async function processWebhook(req, res) {
     const group = msg.chat_id || msg.chatId || 'Unknown';
     const groupName = msg.chat_name || msg.notify || msg.chatName || group;
     const ts = msg.timestamp || Math.floor(Date.now()/1000);
-    const sourceMessageId = msg.id !== undefined && msg.id !== null && msg.id !== ''
-      ? String(msg.id)
-      : '';
     
     console.log(`👤 Sender: ${sender}`);
     console.log(`👥 Group: ${group} (${groupName})`);
@@ -409,11 +374,6 @@ async function processWebhook(req, res) {
     // ⭐ SKIP INDIVIDUAL/PRIVATE MESSAGES ⭐
     if (!group.includes('@g.us') && !group.includes('g.us')) {
       console.log(`⏭️ SKIPPING: Individual/private message (not a group). Chat ID: ${group}`);
-      continue;
-    }
-
-    if (sourceMessageId && await DB.hasWebhookMessage(channelId, sourceMessageId)) {
-      console.log(`⏭️ Skipping duplicate WhatsApp message: ${sourceMessageId}`);
       continue;
     }
     
@@ -445,7 +405,6 @@ async function processWebhook(req, res) {
     // Create listing object
     const listing = {
       id: `${ts}-${Math.random().toString(36).slice(2,7)}`,
-      ...(sourceMessageId ? { sourceMessageId } : {}),
       type: classified?.type || 'MESSAGE',
       condition: classified?.condition || null,
       model: classified?.model || null,
@@ -480,11 +439,7 @@ async function processWebhook(req, res) {
     console.log(`   Price: ${listing.price || 'N/A'} ${listing.currency}`);
     
     // Save to database
-    const inserted = await DB.insertListing(listing);
-    if (!inserted) {
-      console.log(`⏭️ Skipping duplicate WhatsApp message: ${sourceMessageId}`);
-      continue;
-    }
+    await DB.insertListing(listing);
     console.log(`💾 Listing saved to database`);
     
     // Check price alerts (only if price exists)
@@ -824,16 +779,6 @@ app.get('/api/channels', authMiddleware, (req, res) => {
 app.post('/api/channels', authMiddleware, async (req, res) => {
   const { id, label, token } = req.body;
   if (!id) return res.status(400).json({ error: 'Channel id required' });
-  if (token) {
-    const duplicate = Object.values(channels).find(channel =>
-      channel.id !== id && channel.token === token
-    );
-    if (duplicate) {
-      return res.status(409).json({
-        error: `This token is already assigned to channel "${duplicate.label}" (${duplicate.id})`,
-      });
-    }
-  }
   const ch = getOrCreateChannel(id, label);
   if (label) ch.label = label;
   if (token) ch.token = token;
@@ -845,14 +790,8 @@ app.post('/api/channels', authMiddleware, async (req, res) => {
 app.patch('/api/channels/:id/toggle', authMiddleware, async (req, res) => {
   const ch = channels[req.params.id];
   if (!ch) return res.status(404).json({ error: 'Channel not found' });
-  const previousActive = ch.active;
   ch.active = !ch.active;
-  try {
-    await updateChannelInDB(req.params.id, { active: ch.active });
-  } catch (e) {
-    ch.active = previousActive;
-    return res.status(500).json({ error: e.message });
-  }
+  await updateChannelInDB(req.params.id, { active: ch.active });
   res.json({ ok: true, active: ch.active });
 });
 
@@ -878,21 +817,13 @@ app.get('/api/channels/:id/groups', authMiddleware, async (req, res) => {
       participants: g.participants_count || 0,
     }));
     if (ch) {
-      ch.groups = ch.groups || {};
       groups.forEach(g => {
         if (!ch.groups[g.id]) ch.groups[g.id] = { id: g.id, name: g.name, enabled: true, messageCount: 0, participants: g.participants };
-        else {
-          ch.groups[g.id].name = g.name;
-          ch.groups[g.id].participants = g.participants;
-          ch.groups[g.id].enabled = ch.groups[g.id].enabled !== false;
-        }
+        else { ch.groups[g.id].name = g.name; ch.groups[g.id].participants = g.participants; }
       });
       await updateChannelGroupsInDB(req.params.id, ch.groups);
     }
-    res.json(groups.map(g => ({
-      ...g,
-      enabled: ch?.groups[g.id]?.enabled !== false,
-    })));
+    res.json(groups);
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -902,39 +833,18 @@ app.patch('/api/channels/:channelId/groups/:groupId', authMiddleware, async (req
   const ch = channels[req.params.channelId];
   if (!ch) return res.status(404).json({ error: 'Channel not found' });
   if (!ch.groups[req.params.groupId]) return res.status(404).json({ error: 'Group not found' });
-  if (typeof req.body.enabled !== 'boolean') return res.status(400).json({ error: 'enabled must be a boolean' });
-  const previousEnabled = ch.groups[req.params.groupId].enabled;
   ch.groups[req.params.groupId].enabled = req.body.enabled;
-  try {
-    await updateChannelGroupsInDB(req.params.channelId, ch.groups);
-  } catch (e) {
-    ch.groups[req.params.groupId].enabled = previousEnabled;
-    return res.status(500).json({ error: e.message });
-  }
-  res.json({ ok: true, enabled: ch.groups[req.params.groupId].enabled !== false });
+  await updateChannelGroupsInDB(req.params.channelId, ch.groups);
+  res.json({ ok: true });
 });
 
 app.put('/api/channels/:channelId/groups', authMiddleware, async (req, res) => {
   const ch = channels[req.params.channelId];
   if (!ch) return res.status(404).json({ error: 'Channel not found' });
   const { groups } = req.body;
-  if (!Array.isArray(groups) || groups.some(g => typeof g.enabled !== 'boolean')) {
-    return res.status(400).json({ error: 'groups must be an array with boolean enabled values' });
-  }
-  const previousStates = Object.fromEntries(Object.entries(ch.groups).map(([id, group]) => [id, group.enabled]));
   groups.forEach(g => { if (ch.groups[g.id]) ch.groups[g.id].enabled = g.enabled; });
-  try {
-    await updateChannelGroupsInDB(req.params.channelId, ch.groups);
-  } catch (e) {
-    Object.entries(previousStates).forEach(([id, enabled]) => {
-      ch.groups[id].enabled = enabled;
-    });
-    return res.status(500).json({ error: e.message });
-  }
-  res.json({
-    ok: true,
-    groups: Object.values(ch.groups).map(({ id, enabled }) => ({ id, enabled: enabled !== false })),
-  });
+  await updateChannelGroupsInDB(req.params.channelId, ch.groups);
+  res.json({ ok: true });
 });
 
 // ── DAILY SNAPSHOT SCHEDULER ──
