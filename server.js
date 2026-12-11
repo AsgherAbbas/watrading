@@ -14,12 +14,6 @@ app.use(cors());
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
-// ⛔ FORCE STOP - IGNORE ALL WEBHOOKS
-app.post(/\/webhook.*/, (req, res) => {
-  console.log(`⛔ BLOCKED: ${req.path} at ${new Date().toISOString()}`);
-  return res.sendStatus(200);
-});
-
 // ── ENV ──
 const CLAUDE_KEY  = process.env.CLAUDE_API_KEY || '';
 const MONGO_URI   = process.env.MONGO_URI || '';
@@ -204,7 +198,7 @@ function getOrCreateChannel(channelId, label='') {
 function isGroupAllowed(channelId, groupId) {
   const ch = channels[channelId];
   if (!ch) {
-    console.log(`⚠️ Channel ${channelId} not found - allowing message (will create channel)`);
+    console.log(`⚠️ Channel ${channelId} not found - allowing message without channel tracking`);
     return true;
   }
   const groupKeys = Object.keys(ch.groups || {});
@@ -231,7 +225,11 @@ function isGroupAllowed(channelId, groupId) {
 }
 
 function trackGroup(channelId, groupId, groupName, msgCount=1) {
-  const ch = getOrCreateChannel(channelId);
+  const ch = channels[channelId];
+  if (!ch) {
+    console.log(`⚠️ Skipping group tracking for unknown channel ${channelId}`);
+    return;
+  }
   if (!ch.groups[groupId]) {
     ch.groups[groupId] = { id: groupId, name: groupName||groupId, enabled: true, messageCount: 0, firstSeen: new Date() };
     console.log(`📁 New group tracked: ${groupName||groupId} for channel ${channelId}`);
