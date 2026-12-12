@@ -1213,7 +1213,14 @@ async function initChannels(){
     // First try to load from server (MongoDB)
     const serverChannels = await api('/api/channels');
     if (serverChannels && serverChannels.length) {
-      localChannels = serverChannels;
+      // One card per channel id and per WhatsApp token (older data could hold copies)
+      const seenIds = new Set(), seenTokens = new Set();
+      localChannels = serverChannels.filter(c => {
+        if (seenIds.has(c.id)) return false;
+        if (c.token && seenTokens.has(c.token)) return false;
+        seenIds.add(c.id); if (c.token) seenTokens.add(c.token);
+        return true;
+      });
       localStorage.setItem('wa_channels', JSON.stringify(localChannels));
       console.log('✅ Loaded channels from MongoDB:', localChannels.length);
     } else {
@@ -1243,7 +1250,15 @@ async function addChannel(){
   const ch={id,label,token,active:true,groups:{}};
   localChannels.push(ch);
   saveChannelsToLocal();
-  try{await api('/api/channels','POST',{id,label,token});}catch(e){console.log('Server sync failed');}
+  try{await api('/api/channels','POST',{id,label,token});}
+  catch(e){
+    // The server refuses a token that's already on another channel: don't keep a copy here
+    localChannels=localChannels.filter(c=>c.id!==id);
+    saveChannelsToLocal();
+    renderChannels();
+    toast('⚠️ '+e.message);
+    return;
+  }
   document.getElementById('chLabel').value='';
   document.getElementById('chToken').value='';
   renderChannels();
@@ -1256,8 +1271,14 @@ async function fetchGroups(chId){
   toast('⏳ Fetching groups...');
   try{
     const groups=await api('/api/channels/'+chId+'/groups');
+    const old=ch.groups||{};
     ch.groups={};
-    groups.forEach(g=>{ch.groups[g.id]={id:g.id,name:g.name,participants:g.participants||0,enabled:true,messageCount:0};});
+    // Keep each group's saved on/off setting and message count
+    groups.forEach(g=>{
+      const prev=old[g.id]||{};
+      const enabled=g.enabled!==undefined?g.enabled!==false:prev.enabled!==false;
+      ch.groups[g.id]={id:g.id,name:g.name,participants:g.participants||0,enabled,messageCount:g.messageCount||prev.messageCount||0};
+    });
     saveChannelsToLocal();
     renderChannels();
     toast('✅ Found '+groups.length+' groups');
@@ -1291,8 +1312,15 @@ async function toggleGroup(chId,groupId,enabled){
   if(!localChannels[idx].groups[groupId]) return;
   localChannels[idx].groups[groupId].enabled=enabled;
   saveChannelsToLocal();
-  try{await api('/api/channels/'+chId+'/groups/'+groupId,'PATCH',{enabled});}catch(e){}
-  renderChannels();
+  renderChannels(); // update the counter straight away, not after the server answers
+  try{
+    await api('/api/channels/'+chId+'/groups/'+encodeURIComponent(groupId),'PATCH',{enabled,name:localChannels[idx].groups[groupId].name});
+  }catch(e){
+    localChannels[idx].groups[groupId].enabled=!enabled;
+    saveChannelsToLocal();
+    renderChannels();
+    toast('⚠️ Could not save that group: '+e.message);
+  }
 }
 
 async function toggleAllGroups(chId,enabled){
@@ -1301,7 +1329,11 @@ async function toggleAllGroups(chId,enabled){
   Object.keys(ch.groups).forEach(gId=>{ch.groups[gId].enabled=enabled;});
   saveChannelsToLocal();
   renderChannels();
-  toast(enabled?'✅ All groups enabled':'⏸ All groups disabled');
+  // Save to the server too; before, this only changed the browser
+  try{
+    await api('/api/channels/'+chId+'/groups','PUT',{groups:Object.values(ch.groups).map(g=>({id:g.id,enabled}))});
+    toast(enabled?'✅ All groups enabled':'⏸ All groups disabled');
+  }catch(e){ toast('⚠️ Could not save groups: '+e.message); }
 }
 
 function renderChannels(){
